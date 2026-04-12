@@ -409,7 +409,7 @@ function Erebus:Init()
 	pcall(function() screenGui.Parent = parent end)
 	if not screenGui.Parent then screenGui.Parent = game.CoreGui end
 	self.ScreenGui = screenGui
-	game:BindToClose(function() self:Cleanup() end)
+	pcall(function() game:BindToClose(function() self:Cleanup() end) end)
 	return self
 end
 
