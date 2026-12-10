@@ -23,9 +23,18 @@
 	Window:Destroy()
 
 	Only one window exists at a time: creating a new one closes the old one.
+
+	Settings + configs are built in (since 1.1). Every window gets a "settings" tab (always last) with
+	hide key, notifications, 5 config slots, auto_save, save/load and unload. Every Toggle, Slider and
+	Keybind is saved automatically under "<tab>/<name>" (or Flag = "custom_id"; Flag = false = not saved).
+	CreateWindow options:
+		ConfigName = "myhub"       -- file prefix in workspace/phosphor (default: the window name)
+		Reload = "lua code"         -- adds auto_reload: this code runs again after every teleport
+		SettingsTab = false         -- opt out of the automatic settings tab
+	Window:SaveConfig() / Window:LoadConfig() / Window:SetSlot(n)
 ]]
 
-local Library = {Version = "1.0"}
+local Library = {Version = "1.1"}
 local DEFAULT_NAME = "phosphor"
 local DEFAULT_WIDTH, DEFAULT_HEIGHT = 470, 500
 
@@ -126,6 +135,44 @@ local function shortKey(key)
 	return s
 end
 
+---------------------------------------------------------------- config files
+
+local HttpService = svc("HttpService")
+local function canFiles()
+	return type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+end
+local function readJSON(path)
+	if not (canFiles() and isfile(path)) then return nil end
+	local ok, data = pcall(function() return HttpService:JSONDecode(readfile(path)) end)
+	return ok and type(data) == "table" and data or nil
+end
+local function writeText(dir, path, text)
+	if not canFiles() then return false end
+	if type(isfolder) == "function" and type(makefolder) == "function" and not isfolder(dir) then pcall(makefolder, dir) end
+	return (pcall(writefile, path, text))
+end
+local queueTeleport = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport)
+
+-- queued on teleport: waits for the new server, then re-runs the window's Reload code until a window is up
+local BOOT_BODY = [==[
+local q = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport)
+local slot = 1
+pcall(function() slot = tonumber(readfile(SLOT_FILE)) or 1 end)
+local okCfg, cfg = pcall(function() return game:GetService("HttpService"):JSONDecode(readfile(CFG_PREFIX .. slot .. ".json")) end)
+if okCfg and type(cfg) == "table" and cfg["settings/auto_reload"] == false then return end
+if not game:IsLoaded() then game.Loaded:Wait() end
+for _ = 1, 40 do
+	local w = getgenv().__phosphor
+	if w and w.alive then return end
+	pcall(function() loadstring(RELOAD)() end)
+	w = getgenv().__phosphor
+	if w and w.alive then return end
+	task.wait(3)
+end
+-- nothing to load here (a lobby?): try again after the next teleport
+if q then q(("loadstring(readfile(%q))()"):format(BOOT)) end
+]==]
+
 ---------------------------------------------------------------- window
 
 local Tab = {}
@@ -147,6 +194,19 @@ function Lib.new(opts)
 	self.hideKey = opts.HideKey or Enum.KeyCode.RightShift
 	self.conns, self.cleanups, self.tabs = {}, {}, {}
 	self.alive, self.visible, self.notifyOn = true, true, true
+
+	-- configs: workspace/<ConfigFolder>/<ConfigName>_<slot>.json
+	self.flags = {}
+	self.configDir = opts.ConfigFolder or "phosphor"
+	self.configName = (tostring(opts.ConfigName or self.name):gsub("[^%w_%-]", "_"))
+	self.reloadCode = type(opts.Reload) == "string" and opts.Reload or nil
+	self.autoSave, self.autoReload = true, true
+	self.slot = 1
+	if canFiles() then
+		pcall(function() self.slot = math.clamp(tonumber(readfile(self:_slotFile())) or 1, 1, 5) end)
+	end
+	self.loadedConfig = readJSON(self:_path())
+	self.dirty = self.loadedConfig == nil -- nothing saved yet: write the first setup soon
 
 	local ok, hui = pcall(function() return gethui and gethui() end)
 	local gui = new("ScreenGui", {
@@ -268,6 +328,17 @@ function Lib.new(opts)
 		end
 	end)
 
+	if opts.SettingsTab ~= false then self:_buildSettings() end
+	task.spawn(function() -- auto-save: write the slot whenever something changed
+		while self.alive do
+			task.wait(2)
+			if self.alive and self.autoSave and self.dirty then self:SaveConfig() end
+		end
+	end)
+	task.delay(1.5, function() -- after saved values are applied, so a saved "auto_reload off" is respected
+		if self.alive then self:_queueReload() end
+	end)
+
 	return self
 end
 
@@ -341,11 +412,16 @@ function Lib:Notify(msg, kind, duration)
 end
 
 function Lib:Tab(name)
-	local tab = setmetatable({lib = self, name = name, order = 0}, Tab)
+	return self:_newTab(name, false)
+end
+
+function Lib:_newTab(name, isSettings)
+	local tab = setmetatable({lib = self, name = name, order = 0, isSettings = isSettings}, Tab)
 	local btn = new("TextButton", {
 		AutoButtonColor = false, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 22),
 		BackgroundColor3 = C.green, BackgroundTransparency = 1, BorderSizePixel = 0, FontFace = FONT,
-		Text = name, TextSize = 12, TextColor3 = C.dim, LayoutOrder = #self.tabs + 1, Parent = self.tabBar,
+		Text = name, TextSize = 12, TextColor3 = C.dim, LayoutOrder = isSettings and 1000 or (#self.tabs + 1),
+		Parent = self.tabBar,
 	}, {corner(5), padding(0, 9, 0, 9)})
 	local page = new("ScrollingFrame", {
 		BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.fromScale(1, 1), CanvasSize = UDim2.new(),
@@ -360,7 +436,11 @@ function Lib:Tab(name)
 	btn.MouseEnter:Connect(function() if self.current ~= tab then tween(btn, 0.12, {TextColor3 = C.text}) end end)
 	btn.MouseLeave:Connect(function() if self.current ~= tab then tween(btn, 0.12, {TextColor3 = C.dim}) end end)
 	table.insert(self.tabs, tab)
-	if not self.current then self:SelectTab(tab) end
+	-- settings is built first but sits last; the script's first tab is the one that opens
+	if not self.current or (not isSettings and self.current.isSettings and not self.userTabShown) then
+		if not isSettings then self.userTabShown = true end
+		self:SelectTab(tab)
+	end
 	return tab
 end
 
@@ -387,6 +467,140 @@ function Lib:Destroy()
 	table.clear(self.conns)
 	pcall(function() self.gui:Destroy() end)
 	if genv.__phosphor == self then genv.__phosphor = nil end
+end
+
+---------------------------------------------------------------- configs
+
+function Lib:_path(slot) return ("%s/%s_%d.json"):format(self.configDir, self.configName, slot or self.slot) end
+function Lib:_slotFile() return ("%s/%s_slot.txt"):format(self.configDir, self.configName) end
+function Lib:_markDirty() self.dirty = true end
+
+-- every Toggle / Slider / Keybind lands here; a saved value is applied right after the element exists
+function Lib:_register(o, tab, api, kind)
+	if o.Flag == false then return end
+	local flag = o.Flag or (tab.name .. "/" .. o.Name)
+	self.flags[flag] = {api = api, kind = kind}
+	local saved = self.loadedConfig and self.loadedConfig[flag]
+	if saved ~= nil then
+		task.defer(function()
+			if self.alive then self:_applyValue(flag, saved) end
+		end)
+	end
+end
+
+function Lib:_applyValue(flag, v)
+	local entry = self.flags[flag]
+	if not entry then return end
+	local api, kind = entry.api, entry.kind
+	if kind == "toggle" and type(v) == "boolean" then
+		if api:Get() ~= v then api:Set(v) end
+	elseif kind == "slider" and type(v) == "number" then
+		if api:Get() ~= v then api:Set(v) end
+	elseif kind == "keybind" and type(v) == "string" then
+		local key
+		if v ~= "none" then
+			local ok, k = pcall(function() return Enum.KeyCode[v] end)
+			if ok then key = k end
+		end
+		if api:Get() ~= key then api:Set(key) end
+	end
+end
+
+function Lib:_collect()
+	local out = {}
+	for flag, e in pairs(self.flags) do
+		local v = e.api:Get()
+		if e.kind == "keybind" then v = v and v.Name or "none" end
+		out[flag] = v
+	end
+	return out
+end
+
+function Lib:SaveConfig()
+	local ok = writeText(self.configDir, self:_path(), HttpService:JSONEncode(self:_collect()))
+	if ok then self.dirty = false end
+	return ok
+end
+
+function Lib:LoadConfig()
+	local data = readJSON(self:_path())
+	if not data then return false end
+	self.loadedConfig = data
+	for flag, v in pairs(data) do self:_applyValue(flag, v) end
+	self.dirty = false
+	return true
+end
+
+function Lib:SetSlot(n)
+	n = math.clamp(math.floor(n), 1, 5)
+	if n == self.slot then return end
+	self.slot = n
+	writeText(self.configDir, self:_slotFile(), tostring(n))
+	if readJSON(self:_path()) then
+		self:LoadConfig()
+		self:Notify(("loaded slot %d"):format(n), "ok")
+	else
+		self:SaveConfig()
+		self:Notify(("slot %d was empty, saved your current setup to it"):format(n), "info")
+	end
+end
+
+function Lib:_queueReload()
+	if self.queued or not (self.reloadCode and self.autoReload and queueTeleport and canFiles()) then return end
+	local boot = ("%s/%s_boot.lua"):format(self.configDir, self.configName)
+	local source = table.concat({
+		"local RELOAD = [==========[" .. self.reloadCode .. "]==========]",
+		("local SLOT_FILE, CFG_PREFIX, BOOT = %q, %q, %q"):format(self:_slotFile(), ("%s/%s_"):format(self.configDir, self.configName), boot),
+		BOOT_BODY,
+	}, "\n")
+	if writeText(self.configDir, boot, source) and pcall(queueTeleport, ("loadstring(readfile(%q))()"):format(boot)) then
+		self.queued = true
+	end
+end
+
+function Lib:_buildSettings()
+	local s = self:_newTab("settings", true)
+	self.settingsTab = s
+
+	s:Section("interface")
+	s:Keybind({Name = "hide_key", Default = self.hideKey, Callback = function(key)
+		self:SetHideKey(key)
+		self:Notify("hide_key = " .. shortKey(key), "info")
+	end})
+	s:Toggle({Name = "notifications", Default = true, Callback = function(on) self.notifyOn = on end})
+
+	if canFiles() then
+		s:Section("config")
+		local token = 0
+		s:Slider({Name = "slot", Desc = "5 separate setups", Min = 1, Max = 5, Default = self.slot, Flag = false, Callback = function(v)
+			token += 1
+			local mine = token
+			task.delay(0.4, function() -- let the slider settle before switching
+				if mine == token and self.alive then self:SetSlot(v) end
+			end)
+		end})
+		s:Toggle({Name = "auto_save", Desc = "saves every change to this slot", Default = true, Callback = function(on)
+			self.autoSave = on
+		end})
+		if self.reloadCode then
+			s:Toggle({Name = "auto_reload", Desc = "comes back after teleports", Default = true, Callback = function(on)
+				self.autoReload = on
+				if on then self:_queueReload() end
+			end})
+		end
+		s:Button({Name = "save_config", Hint = "[save now]", Callback = function()
+			if self:SaveConfig() then self:Notify("saved to slot " .. self.slot, "ok") else self:Notify("couldn't write the config file", "err") end
+		end})
+		s:Button({Name = "load_config", Hint = "[load slot]", Callback = function()
+			if self:LoadConfig() then self:Notify("loaded slot " .. self.slot, "ok") else self:Notify("slot " .. self.slot .. " is empty", "warn") end
+		end})
+	end
+
+	s:Section("session")
+	s:Button({Name = "unload", Hint = "[remove gui]", Callback = function() self:Destroy() end})
+	local execName, execVersion = "unknown", ""
+	pcall(function() execName, execVersion = identifyexecutor() end)
+	s:Label(("%s v%s · %s %s"):format(self.name, Library.Version, tostring(execName):lower(), tostring(execVersion or "")))
 end
 
 
@@ -437,6 +651,7 @@ function Tab:Label(text)
 end
 
 function Tab:Toggle(o)
+	local lib = self.lib
 	local state = o.Default and true or false
 	local row = self:_row(28)
 
@@ -467,11 +682,13 @@ function Tab:Toggle(o)
 	function api:Set(v, silent)
 		state = v and true or false
 		render(true)
+		lib:_markDirty()
 		if not silent and o.Callback then task.spawn(o.Callback, state) end
 	end
 	function api:Get() return state end
 	row.MouseButton1Click:Connect(function() api:Set(not state) end)
 	render(false)
+	lib:_register(o, self, api, "toggle")
 	return api
 end
 
@@ -551,6 +768,7 @@ function Tab:Slider(o)
 		if v == value then render(instant) return end
 		value = v
 		render(instant)
+		lib:_markDirty()
 		if not silent and o.Callback then task.spawn(o.Callback, value) end
 	end
 	function api:Get() return value end
@@ -590,6 +808,7 @@ function Tab:Slider(o)
 	end)
 
 	render(true)
+	lib:_register(o, self, api, "slider")
 	return api
 end
 
@@ -626,6 +845,7 @@ function Tab:Keybind(o)
 	function api:Set(k, silent)
 		key = k
 		render()
+		lib:_markDirty()
 		if not silent and o.Callback then task.spawn(o.Callback, key) end
 	end
 	function api:Get() return key end
@@ -648,6 +868,7 @@ function Tab:Keybind(o)
 		end
 	end))
 	render()
+	lib:_register(o, self, api, "keybind")
 	return api
 end
 
