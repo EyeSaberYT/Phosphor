@@ -32,9 +32,13 @@
 		Reload = "lua code"         -- adds auto_reload: this code runs again after every teleport
 		SettingsTab = false         -- opt out of the automatic settings tab
 	Window:SaveConfig() / Window:LoadConfig() / Window:SetSlot(n)
+
+	Server tools (since 1.4, also in the settings tab): rejoin, server_hop (the emptiest server you
+	haven't been in for 30 minutes) and auto_rejoin (after a kick or disconnect).
+	Window:Rejoin() / Window:ServerHop()
 ]]
 
-local Library = {Version = "1.3"}
+local Library = {Version = "1.4"}
 local DEFAULT_NAME = "phosphor"
 local DEFAULT_WIDTH, DEFAULT_HEIGHT = 470, 500
 
@@ -45,6 +49,8 @@ local Players = svc("Players")
 local TweenService = svc("TweenService")
 local UserInputService = svc("UserInputService")
 local RunService = svc("RunService")
+local TeleportService = svc("TeleportService")
+local GuiService = svc("GuiService")
 local LocalPlayer = Players.LocalPlayer
 
 local genv = (getgenv and getgenv()) or _G
@@ -152,6 +158,22 @@ local function writeText(dir, path, text)
 	return (pcall(writefile, path, text))
 end
 local queueTeleport = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport)
+
+-- servers you've been in lately (a file, so it lasts through teleports): server_hop skips them for 30 min
+local VISITED_FILE = "phosphor/visited_servers.json"
+local function visitedServers()
+	local list, now, kept = readJSON(VISITED_FILE) or {}, os.time(), {}
+	for id, t in pairs(list) do
+		if now - (tonumber(t) or 0) < 1800 then kept[id] = t end
+	end
+	return kept
+end
+local function markVisited(jobId)
+	if not (canFiles() and type(jobId) == "string" and jobId ~= "") then return end
+	local list = visitedServers()
+	list[jobId] = os.time()
+	writeText("phosphor", VISITED_FILE, HttpService:JSONEncode(list))
+end
 
 -- queued on teleport: waits for the new server, then re-runs the window's Reload code until a window is up.
 -- It keeps itself queued through every server, but only reloads in the game (universe) it was made for,
@@ -337,6 +359,8 @@ function Lib.new(opts)
 	end)
 
 	if opts.SettingsTab ~= false then self:_buildSettings() end
+	markVisited(game.JobId) -- server_hop won't send you straight back here
+	task.spawn(function() self:_watchKicks() end) -- waits briefly for Roblox's prompt gui
 	task.spawn(function() -- auto-save: write the slot whenever something changed
 		while self.alive do
 			task.wait(2)
@@ -351,6 +375,10 @@ function Lib.new(opts)
 end
 
 function Lib:Track(conn)
+	if not self.alive then -- closed already (e.g. while something waited): don't keep it around
+		pcall(function() conn:Disconnect() end)
+		return conn
+	end
 	table.insert(self.conns, conn)
 	return conn
 end
@@ -573,6 +601,94 @@ function Lib:_queueReload()
 	end
 end
 
+---------------------------------------------------------------- server tools
+
+-- back into this server; alone in it, it closes as you leave, so then a fresh one of the same place
+function Lib:Rejoin()
+	self:Notify("rejoining...", "info")
+	local ok, err = pcall(function()
+		if #Players:GetPlayers() <= 1 or game.PrivateServerId ~= "" then
+			TeleportService:Teleport(game.PlaceId, LocalPlayer)
+		else
+			TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
+		end
+	end)
+	if not ok then self:Notify("rejoin failed: " .. tostring(err), "err") end
+end
+
+-- another public server: the emptiest ones with room you haven't been in for 30 minutes,
+-- trying the next one when a teleport fails
+function Lib:ServerHop()
+	if self._hopping then return end
+	self._hopping = true
+	self:Notify("looking for another server...", "info")
+	task.spawn(function()
+		local placeId, visited = game.PlaceId, visitedServers()
+		visited[game.JobId] = true
+		local found, cursor = {}, nil
+		for _ = 1, 4 do -- up to 400 servers, emptiest first
+			local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100&excludeFullGames=true"):format(placeId)
+			if cursor then url ..= "&cursor=" .. HttpService:UrlEncode(cursor) end
+			local ok, body = pcall(game.HttpGet, game, url)
+			local okJ, data = pcall(function() return HttpService:JSONDecode(body) end)
+			if not (ok and okJ and type(data) == "table") then break end
+			for _, s in ipairs(data.data or {}) do
+				if type(s) == "table" and type(s.id) == "string" and not visited[s.id]
+					and (tonumber(s.playing) or 0) < (tonumber(s.maxPlayers) or 0) then
+					table.insert(found, s)
+				end
+			end
+			cursor = data.nextPageCursor
+			if not cursor or #found >= 25 then break end
+		end
+		if #found == 0 then
+			self._hopping = false
+			self:Notify("no other server with room found", "warn")
+			return
+		end
+		table.sort(found, function(a, b) return (tonumber(a.playing) or 0) < (tonumber(b.playing) or 0) end)
+		local failed = false
+		local conn = TeleportService.TeleportInitFailed:Connect(function(player)
+			if player == LocalPlayer then failed = true end
+		end)
+		for i = 1, math.min(4, #found) do
+			local s = found[i]
+			failed = false
+			markVisited(s.id)
+			self:Notify(("joining a server with %d/%d players"):format(tonumber(s.playing) or 0, tonumber(s.maxPlayers) or 0), "info")
+			pcall(function() TeleportService:TeleportToPlaceInstance(placeId, s.id, LocalPlayer) end)
+			local t = os.clock()
+			while not failed and os.clock() - t < 8 do task.wait(0.25) end
+			if not failed then break end -- on our way out
+		end
+		conn:Disconnect()
+		self._hopping = false
+	end)
+end
+
+-- auto_rejoin: a kick or a lost connection shows Roblox's error prompt; join the game again from there
+function Lib:_watchKicks()
+	local function onError()
+		if not (self.alive and self.autoRejoin) then return end
+		if self._rejoinAt and os.clock() - self._rejoinAt < 15 then return end -- one try every 15 s
+		self._rejoinAt = os.clock()
+		task.delay(2, function()
+			pcall(function() TeleportService:Teleport(game.PlaceId, LocalPlayer) end)
+		end)
+	end
+	self:Track(GuiService.ErrorMessageChanged:Connect(function()
+		local ok, msg = pcall(function() return GuiService:GetErrorMessage() end)
+		if ok and msg == "" then return end -- the prompt went away again
+		onError()
+	end))
+	pcall(function() -- the error prompt itself, as a second signal
+		local overlay = game:GetService("CoreGui"):WaitForChild("RobloxPromptGui", 5):WaitForChild("promptOverlay", 5)
+		self:Track(overlay.ChildAdded:Connect(function(child)
+			if child.Name == "ErrorPrompt" then onError() end
+		end))
+	end)
+end
+
 function Lib:_buildSettings()
 	local s = self:_newTab("settings", true)
 	self.settingsTab = s
@@ -610,6 +726,13 @@ function Lib:_buildSettings()
 			if self:LoadConfig() then self:Notify("loaded slot " .. self.slot, "ok") else self:Notify("slot " .. self.slot .. " is empty", "warn") end
 		end})
 	end
+
+	s:Section("server")
+	s:Button({Name = "rejoin", Hint = "[same server]", Callback = function() self:Rejoin() end})
+	s:Button({Name = "server_hop", Hint = "[emptiest server]", Callback = function() self:ServerHop() end})
+	s:Toggle({Name = "auto_rejoin", Desc = "joins again after a kick or disconnect", Default = false, Callback = function(on)
+		self.autoRejoin = on
+	end})
 
 	s:Section("session")
 	s:Button({Name = "unload", Hint = "[remove gui]", Callback = function() self:Destroy() end})
