@@ -34,7 +34,7 @@
 	Window:SaveConfig() / Window:LoadConfig() / Window:SetSlot(n)
 ]]
 
-local Library = {Version = "1.1"}
+local Library = {Version = "1.3"}
 local DEFAULT_NAME = "phosphor"
 local DEFAULT_WIDTH, DEFAULT_HEIGHT = 470, 500
 
@@ -153,14 +153,24 @@ local function writeText(dir, path, text)
 end
 local queueTeleport = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport)
 
--- queued on teleport: waits for the new server, then re-runs the window's Reload code until a window is up
+-- queued on teleport: waits for the new server, then re-runs the window's Reload code until a window is up.
+-- It keeps itself queued through every server, but only reloads in the game (universe) it was made for,
+-- so several hubs for different games can each keep their own boot without getting in each other's way.
 local BOOT_BODY = [==[
 local q = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport)
 local slot = 1
 pcall(function() slot = tonumber(readfile(SLOT_FILE)) or 1 end)
 local okCfg, cfg = pcall(function() return game:GetService("HttpService"):JSONDecode(readfile(CFG_PREFIX .. slot .. ".json")) end)
 if okCfg and type(cfg) == "table" and cfg["settings/auto_reload"] == false then return end
+-- cover the next teleport straight away, once per server and hub (the window's own queue checks the same flag)
+local flags = getgenv().__phosphorQueuedFor or {}
+getgenv().__phosphorQueuedFor = flags
+if q and not flags[CONFIG] then
+	flags[CONFIG] = true
+	pcall(q, ("loadstring(readfile(%q))()"):format(BOOT))
+end
 if not game:IsLoaded() then game.Loaded:Wait() end
+if GAME_ID ~= 0 and game.GameId ~= 0 and game.GameId ~= GAME_ID then return end -- another game: just ride along
 for _ = 1, 40 do
 	local w = getgenv().__phosphor
 	if w and w.alive then return end
@@ -169,8 +179,6 @@ for _ = 1, 40 do
 	if w and w.alive then return end
 	task.wait(3)
 end
--- nothing to load here (a lobby?): try again after the next teleport
-if q then q(("loadstring(readfile(%q))()"):format(BOOT)) end
 ]==]
 
 ---------------------------------------------------------------- window
@@ -546,15 +554,22 @@ function Lib:SetSlot(n)
 end
 
 function Lib:_queueReload()
-	if self.queued or not (self.reloadCode and self.autoReload and queueTeleport and canFiles()) then return end
+	-- one queued reload per server for each hub (keyed by config name, so hubs don't block each other)
+	local flags = genv.__phosphorQueuedFor or {}
+	genv.__phosphorQueuedFor = flags
+	if self.queued or flags[self.configName] then return end
+	if not (self.reloadCode and self.autoReload and queueTeleport and canFiles()) then return end
 	local boot = ("%s/%s_boot.lua"):format(self.configDir, self.configName)
 	local source = table.concat({
 		"local RELOAD = [==========[" .. self.reloadCode .. "]==========]",
-		("local SLOT_FILE, CFG_PREFIX, BOOT = %q, %q, %q"):format(self:_slotFile(), ("%s/%s_"):format(self.configDir, self.configName), boot),
+		("local SLOT_FILE, CFG_PREFIX, BOOT, CONFIG = %q, %q, %q, %q"):format(
+			self:_slotFile(), ("%s/%s_"):format(self.configDir, self.configName), boot, self.configName),
+		("local GAME_ID = %d"):format(game.GameId), -- reload only in this game
 		BOOT_BODY,
 	}, "\n")
 	if writeText(self.configDir, boot, source) and pcall(queueTeleport, ("loadstring(readfile(%q))()"):format(boot)) then
 		self.queued = true
+		flags[self.configName] = true
 	end
 end
 
